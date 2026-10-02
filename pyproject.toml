@@ -34,7 +34,7 @@ dev = ["pytest>=7.0.0", "pytest-asyncio>=0.21.0", "respx>=0.20.0"]
 redline-mcp = "redline_mcp.server:main_sync"
 
 [project.urls]
-Homepage = "https://legal.nohumannearby.com"
+Homepage = "https://redline.nohumannearby.com"
 Repository = "https://github.com/NoBanks/redline-mcp"
 
 [tool.hatch.build.targets.wheel]
