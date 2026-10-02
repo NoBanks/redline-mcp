@@ -1,387 +1,298 @@
-"""REDLINE MCP Server - Sovereign AI for legal contract review."""
+"""MCP server for REDLINE by No Human Nearby."""
 
+from __future__ import annotations
+
+import base64
+import json
 import os
-import sys
+from pathlib import Path
 from typing import Any
 
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
-from mcp.types import Tool, TextContent
+from mcp.types import TextContent, Tool
+from pydantic import ValidationError
 
-from redline_mcp.client import REDLINEClient, REDLINEAPIError
+from redline_mcp.client import RedlineAPIError, RedlineClient
 from redline_mcp.schemas import (
-    RedlineContractInput,
-    ExtractTermsInput,
-    CheckComplianceInput,
-    SummarizeChangesInput,
-    FlagPrivilegeRisksInput,
+    AnalyzeContractInput,
+    GetAnalysisInput,
+    GetUsageInput,
+    ListAnalysesInput,
 )
 
-APP_NAME = "redline-mcp"
-APP_VERSION = "1.0.0"
+SERVER_INSTRUCTIONS = (
+    "REDLINE by No Human Nearby is sovereign AI contract review for law firms: "
+    "it reads a contract, scores its risk from 1 to 10, flags issues with "
+    "severities and recommendations, and lists missing provisions. Privacy rule: "
+    "when you analyze a contract, the file is uploaded straight from the user's "
+    "disk to REDLINE's own servers; these tools never ask for pasted contract "
+    "text and never return the full document text. A paid Firm-tier (or higher) "
+    "API key from https://redline.nohumannearby.com is required; set it as the "
+    "REDLINE_API_KEY environment variable (keys start with nhn_)."
+)
 
-server = Server(APP_NAME)
+ALLOWED_EXTENSIONS = {".pdf", ".docx", ".doc", ".txt", ".rtf"}
+MAX_FILE_BYTES = 25 * 1024 * 1024
+
+CONTENT_TYPES = {
+    ".pdf": "application/pdf",
+    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ".doc": "application/msword",
+    ".txt": "text/plain",
+    ".rtf": "application/rtf",
+}
+
+server = Server("redline-mcp", instructions=SERVER_INSTRUCTIONS)
 
 
-def _get_client() -> REDLINEClient:
-    """Initialize and return REDLINE client from environment variables."""
-    api_base = os.environ.get("REDLINE_API_BASE")
-    api_key = os.environ.get("REDLINE_API_KEY")
-    firm_id = os.environ.get("REDLINE_FIRM_ID")
+def _error(code: Any, message: str, hint: str) -> list[TextContent]:
+    payload = {"error": {"code": code, "message": message, "hint": hint}}
+    return [TextContent(type="text", text=json.dumps(payload, indent=2))]
 
-    if not api_base or not api_key:
-        raise ValueError(
-            "REDLINE_API_BASE and REDLINE_API_KEY environment variables are required"
+
+def _result(data: Any) -> list[TextContent]:
+    return [TextContent(type="text", text=json.dumps(data, indent=2))]
+
+
+def _hint_for(status: int, error: str) -> str:
+    if status == 401:
+        return "Check REDLINE_API_KEY (keys start with nhn_)."
+    if status == 403 and "contract limit" in error.lower():
+        return "Monthly contract limit reached. It resets with your billing cycle, or upgrade at https://redline.nohumannearby.com"
+    if status == 403:
+        return "API access needs the Firm tier: https://redline.nohumannearby.com"
+    if status == 429:
+        return "Daily API limit reached; resets at midnight UTC."
+    if status == 404:
+        return "Check the analysis id with list_analyses."
+    return "See https://redline.nohumannearby.com for API status and docs."
+
+
+def _snake(name: str) -> str:
+    out = []
+    for ch in name:
+        if ch.isupper():
+            out.append("_")
+            out.append(ch.lower())
+        else:
+            out.append(ch)
+    return "".join(out).lstrip("_")
+
+
+def _snake_keys(obj: Any) -> Any:
+    if isinstance(obj, dict):
+        return {_snake(str(k)): _snake_keys(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_snake_keys(v) for v in obj]
+    return obj
+
+
+async def _run_analyze(arguments: dict[str, Any]) -> list[TextContent]:
+    try:
+        params = AnalyzeContractInput.model_validate(arguments)
+    except ValidationError as exc:
+        return _error("validation", str(exc), "Provide file_path and optional max_issues (1-100).")
+
+    path = Path(params.file_path).expanduser()
+    if not path.is_file():
+        return _error("file", f"File not found: {path}", "Pass an absolute path or a ~ path to an existing file.")
+    ext = path.suffix.lower()
+    if ext not in ALLOWED_EXTENSIONS:
+        return _error(
+            "file",
+            f"Unsupported file type: {ext or '(none)'}",
+            "Allowed extensions: .pdf, .docx, .doc, .txt, .rtf",
         )
+    size = path.stat().st_size
+    if size > MAX_FILE_BYTES:
+        return _error("file", f"File is too large: {size} bytes", "Maximum file size is 25 MB.")
 
-    return REDLINEClient(api_base=api_base, api_key=api_key, firm_id=firm_id)
+    content_b64 = base64.b64encode(path.read_bytes()).decode("ascii")
+    content_type = CONTENT_TYPES[ext]
+
+    try:
+        client = RedlineClient()
+    except RedlineAPIError as exc:
+        return _error(exc.status, exc.error, exc.message or "")
+
+    try:
+        data = await client.analyze(path.name, content_b64, content_type)
+    except RedlineAPIError as exc:
+        return _error(exc.status, exc.message or exc.error, _hint_for(exc.status, exc.error))
+
+    analysis = data.get("analysis") or {}
+    metadata = data.get("metadata") or {}
+    issues = analysis.get("issues") or []
+
+    issue_counts: dict[str, int] = {}
+    for issue in issues:
+        if isinstance(issue, dict):
+            severity = str(issue.get("severity") or "unknown")
+        else:
+            severity = "unknown"
+        issue_counts[severity] = issue_counts.get(severity, 0) + 1
+
+    top_issues = []
+    for issue in issues[: params.max_issues]:
+        if not isinstance(issue, dict):
+            top_issues.append({"title": str(issue)})
+            continue
+        reduced: dict[str, Any] = {}
+        severity = issue.get("severity")
+        if severity is not None:
+            reduced["severity"] = severity
+        title = issue.get("title", issue.get("issue"))
+        if title is not None:
+            reduced["title"] = title
+        clause = issue.get("clause", issue.get("section"))
+        if clause is not None:
+            reduced["clause"] = clause
+        recommendation = issue.get("recommendation")
+        if recommendation is not None:
+            reduced["recommendation"] = recommendation
+        top_issues.append(reduced)
+
+    summary = {
+        "filename": path.name,
+        "contract_type": analysis.get("contractType"),
+        "risk_score": analysis.get("riskScore"),
+        "overall_assessment": analysis.get("overallAssessment"),
+        "executive_summary": analysis.get("executiveSummary"),
+        "issue_counts": issue_counts,
+        "top_issues": top_issues,
+        "missing_provisions": analysis.get("missingProvisions") or [],
+        "processing_time_seconds": metadata.get("processingTimeSeconds"),
+        "contracts_remaining": metadata.get("contractsRemaining"),
+    }
+    return _result(summary)
+
+
+async def _run_list(arguments: dict[str, Any]) -> list[TextContent]:
+    try:
+        params = ListAnalysesInput.model_validate(arguments)
+    except ValidationError as exc:
+        return _error("validation", str(exc), "Provide limit (1-100) and offset (>= 0).")
+
+    try:
+        client = RedlineClient()
+    except RedlineAPIError as exc:
+        return _error(exc.status, exc.error, exc.message or "")
+
+    try:
+        data = await client.history(params.limit, params.offset)
+    except RedlineAPIError as exc:
+        return _error(exc.status, exc.message or exc.error, _hint_for(exc.status, exc.error))
+
+    return _result(
+        {
+            "analyses": _snake_keys(data.get("history") or []),
+            "pagination": _snake_keys(data.get("pagination") or {}),
+        }
+    )
+
+
+async def _run_get(arguments: dict[str, Any]) -> list[TextContent]:
+    try:
+        params = GetAnalysisInput.model_validate(arguments)
+    except ValidationError as exc:
+        return _error("validation", str(exc), "Provide a non-empty analysis_id.")
+
+    try:
+        client = RedlineClient()
+    except RedlineAPIError as exc:
+        return _error(exc.status, exc.error, exc.message or "")
+
+    try:
+        data = await client.analysis(params.analysis_id)
+    except RedlineAPIError as exc:
+        return _error(exc.status, exc.message or exc.error, _hint_for(exc.status, exc.error))
+
+    return _result(_snake_keys(data.get("analysis") or {}))
+
+
+async def _run_usage(arguments: dict[str, Any]) -> list[TextContent]:
+    try:
+        GetUsageInput.model_validate(arguments)
+    except ValidationError as exc:
+        return _error("validation", str(exc), "get_usage takes no arguments.")
+
+    try:
+        client = RedlineClient()
+    except RedlineAPIError as exc:
+        return _error(exc.status, exc.error, exc.message or "")
+
+    try:
+        data = await client.usage()
+    except RedlineAPIError as exc:
+        return _error(exc.status, exc.message or exc.error, _hint_for(exc.status, exc.error))
+
+    return _result(_snake_keys(data.get("usage") or {}))
 
 
 @server.list_tools()
 async def list_tools() -> list[Tool]:
-    """Return all available MCP tools."""
     return [
         Tool(
-            name="redline_contract",
+            name="analyze_contract",
             description=(
-                "Run a full prelim redline pass on a contract. Returns suggested edits "
-                "with rationale, organized by clause type. "
-                "IMPORTANT: Output is suggestion-only and MUST be reviewed by a human "
-                "attorney before sending to opposing counsel."
+                "Use this when the user wants REDLINE to review a contract file on their "
+                "computer for risk. Privacy rule: the document is uploaded straight from "
+                "disk to REDLINE's own servers; this tool never asks for pasted contract "
+                "text and never returns the full document text."
             ),
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "contract_text": {
-                        "type": "string",
-                        "description": "Full text of the contract to redline",
-                    },
-                    "client_role": {
-                        "type": "string",
-                        "enum": [
-                            "buyer",
-                            "seller",
-                            "licensee",
-                            "licensor",
-                            "lender",
-                            "borrower",
-                            "employer",
-                            "employee",
-                            "service_provider",
-                            "client",
-                        ],
-                        "description": "Which side the firm represents",
-                    },
-                    "jurisdiction": {
-                        "type": "string",
-                        "description": "Primary jurisdiction (e.g. Delaware, California, New York)",
-                    },
-                    "redline_aggressiveness": {
-                        "type": "string",
-                        "enum": ["conservative", "balanced", "aggressive"],
-                        "default": "balanced",
-                        "description": "Level of redline aggressiveness",
-                    },
-                },
-                "required": ["contract_text", "client_role"],
-            },
+            inputSchema=AnalyzeContractInput.model_json_schema(),
         ),
         Tool(
-            name="extract_terms",
-            description=(
-                "Extract key terms from a contract: parties, effective date, term, "
-                "payment terms, termination triggers, governing law, indemnities, "
-                "IP assignment. Returns structured JSON."
-            ),
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "contract_text": {
-                        "type": "string",
-                        "description": "Full text of the contract",
-                    },
-                    "term_types": {
-                        "type": "array",
-                        "items": {
-                            "type": "string",
-                            "enum": [
-                                "parties",
-                                "effective_date",
-                                "term_length",
-                                "payment",
-                                "termination",
-                                "governing_law",
-                                "indemnification",
-                                "ip_assignment",
-                                "confidentiality",
-                                "non_compete",
-                                "all",
-                            ],
-                        },
-                        "default": ["all"],
-                        "description": "Types of terms to extract",
-                    },
-                },
-                "required": ["contract_text"],
-            },
+            name="list_analyses",
+            description="Use this when the user wants to see their past REDLINE reviews.",
+            inputSchema=ListAnalysesInput.model_json_schema(),
         ),
         Tool(
-            name="check_compliance",
-            description=(
-                "Check a contract against a compliance framework: HIPAA, GDPR, CCPA, "
-                "SOC2, PCI-DSS. Returns clause-by-clause compliance status with "
-                "citations to the framework section."
-            ),
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "contract_text": {
-                        "type": "string",
-                        "description": "Full text of the contract",
-                    },
-                    "framework": {
-                        "type": "string",
-                        "enum": ["HIPAA", "GDPR", "CCPA", "SOC2", "PCI_DSS", "FERPA", "SOX"],
-                        "description": "Compliance framework to check against",
-                    },
-                },
-                "required": ["contract_text", "framework"],
-            },
+            name="get_analysis",
+            description="Use this when the user wants the full results of one past REDLINE review.",
+            inputSchema=GetAnalysisInput.model_json_schema(),
         ),
         Tool(
-            name="summarize_changes",
+            name="get_usage",
             description=(
-                "Diff two versions of a contract (before/after) and summarize what "
-                "materially changed. Returns a plain-English summary suitable for "
-                "an attorney memo."
+                "Use this when the user asks how many contract reviews or API calls they have left."
             ),
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "before_text": {
-                        "type": "string",
-                        "description": "Original contract text",
-                    },
-                    "after_text": {
-                        "type": "string",
-                        "description": "Modified contract text",
-                    },
-                    "summary_depth": {
-                        "type": "string",
-                        "enum": ["one_paragraph", "section_by_section", "detailed_memo"],
-                        "default": "section_by_section",
-                        "description": "Depth of summary to generate",
-                    },
-                },
-                "required": ["before_text", "after_text"],
-            },
-        ),
-        Tool(
-            name="flag_privilege_risks",
-            description=(
-                "Scan a document for attorney-client privilege risks. Flags any content "
-                "that could waive privilege if shared with the wrong party. "
-                "Critical pre-disclosure check."
-            ),
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "document_text": {
-                        "type": "string",
-                        "description": "Full text of the document to scan",
-                    },
-                    "intended_recipients": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "description": (
-                            "Who the doc will be shared with "
-                            "(e.g. opposing_counsel, third_party_vendor, client_email)"
-                        ),
-                    },
-                },
-                "required": ["document_text", "intended_recipients"],
-            },
+            inputSchema=GetUsageInput.model_json_schema(),
         ),
     ]
 
 
 @server.call_tool()
-async def call_tool(name: str, arguments: Any) -> list[TextContent]:
-    """Handle tool calls and dispatch to appropriate handler."""
-    client = _get_client()
-
-    try:
-        if name == "redline_contract":
-            return await _handle_redline_contract(client, arguments)
-        elif name == "extract_terms":
-            return await _handle_extract_terms(client, arguments)
-        elif name == "check_compliance":
-            return await _handle_check_compliance(client, arguments)
-        elif name == "summarize_changes":
-            return await _handle_summarize_changes(client, arguments)
-        elif name == "flag_privilege_risks":
-            return await _handle_flag_privilege_risks(client, arguments)
-        else:
-            raise ValueError(f"Unknown tool: {name}")
-    except REDLINEAPIError as e:
-        return [
-            TextContent(
-                type="text",
-                text=(
-                    f"REDLINE API Error: {e.message}\n\n"
-                    "Please review the error and consult with a supervising attorney "
-                    "before proceeding with any contract-related actions."
-                ),
-            )
-        ]
-    except Exception as e:
-        return [
-            TextContent(
-                type="text",
-                text=(
-                    f"Error: {str(e)}\n\n"
-                    "Please consult with a supervising attorney before proceeding "
-                    "with any contract-related actions."
-                ),
-            )
-        ]
-
-
-async def _handle_redline_contract(
-    client: REDLINEClient, arguments: dict
-) -> list[TextContent]:
-    """Handle redline_contract tool call."""
-    validated = RedlineContractInput(**arguments)
-
-    payload = {
-        "contract_text": validated.contract_text,
-        "client_role": validated.client_role,
-    }
-    if validated.jurisdiction:
-        payload["jurisdiction"] = validated.jurisdiction
-    if validated.redline_aggressiveness:
-        payload["redline_aggressiveness"] = validated.redline_aggressiveness
-
-    result = await client.post("/v1/redline", json=payload)
-
-    summary = result.get("summary", "")
-    human_review_msg = (
-        "\n\n" + "=" * 60 + "\n"
-        "HUMAN ATTORNEY REVIEW REQUIRED\n"
-        "=" * 60 + "\n"
-        "This redline output is SUGGESTION-ONLY and MUST be reviewed by a "
-        "qualified attorney before sending to opposing counsel. "
-        "The suggestions do not constitute legal advice.\n"
-    )
-
-    return [
-        TextContent(
-            type="text",
-            text=summary + human_review_msg,
+async def call_tool(name: str, arguments: dict[str, Any]) -> list[TextContent]:
+    if not os.environ.get("REDLINE_API_KEY"):
+        return _error(
+            "config",
+            "REDLINE_API_KEY is not set.",
+            "Get a Firm-tier key at https://redline.nohumannearby.com and set REDLINE_API_KEY (keys start with nhn_).",
         )
-    ]
+
+    if name == "analyze_contract":
+        return await _run_analyze(arguments or {})
+    if name == "list_analyses":
+        return await _run_list(arguments or {})
+    if name == "get_analysis":
+        return await _run_get(arguments or {})
+    if name == "get_usage":
+        return await _run_usage(arguments or {})
+    return _error("validation", f"Unknown tool: {name}", "Use one of: analyze_contract, list_analyses, get_analysis, get_usage.")
 
 
-async def _handle_extract_terms(
-    client: REDLINEClient, arguments: dict
-) -> list[TextContent]:
-    """Handle extract_terms tool call."""
-    validated = ExtractTermsInput(**arguments)
-
-    payload = {
-        "contract_text": validated.contract_text,
-        "term_types": validated.term_types,
-    }
-
-    result = await client.post("/v1/extract", json=payload)
-
-    return [
-        TextContent(
-            type="text",
-            text=f"Extracted Terms:\n{result}",
-        )
-    ]
+async def main() -> None:
+    async with stdio_server() as (read_stream, write_stream):
+        await server.run(read_stream, write_stream, server.create_initialization_options())
 
 
-async def _handle_check_compliance(
-    client: REDLINEClient, arguments: dict
-) -> list[TextContent]:
-    """Handle check_compliance tool call."""
-    validated = CheckComplianceInput(**arguments)
-
-    payload = {
-        "contract_text": validated.contract_text,
-        "framework": validated.framework,
-    }
-
-    result = await client.post("/v1/compliance", json=payload)
-
-    return [
-        TextContent(
-            type="text",
-            text=f"Compliance Check Results:\n{result}",
-        )
-    ]
-
-
-async def _handle_summarize_changes(
-    client: REDLINEClient, arguments: dict
-) -> list[TextContent]:
-    """Handle summarize_changes tool call."""
-    validated = SummarizeChangesInput(**arguments)
-
-    payload = {
-        "before_text": validated.before_text,
-        "after_text": validated.after_text,
-    }
-    if validated.summary_depth:
-        payload["summary_depth"] = validated.summary_depth
-
-    result = await client.post("/v1/diff-summarize", json=payload)
-
-    return [
-        TextContent(
-            type="text",
-            text=f"Change Summary:\n{result}",
-        )
-    ]
-
-
-async def _handle_flag_privilege_risks(
-    client: REDLINEClient, arguments: dict
-) -> list[TextContent]:
-    """Handle flag_privilege_risks tool call."""
-    validated = FlagPrivilegeRisksInput(**arguments)
-
-    payload = {
-        "document_text": validated.document_text,
-        "intended_recipients": validated.intended_recipients,
-    }
-
-    result = await client.post("/v1/privilege-scan", json=payload)
-
-    return [
-        TextContent(
-            type="text",
-            text=f"Privilege Risk Scan:\n{result}",
-        )
-    ]
-
-
-async def main():
-    """Main entry point for the MCP server."""
-    await stdio_server.serve(server)
-
-
-def run():
-    """Sync wrapper for console entry point."""
+def main_sync() -> None:
     import asyncio
 
-    try:
-        asyncio.run(main())
-    except KeyboardInterrupt:
-        sys.exit(0)
+    asyncio.run(main())
 
 
 if __name__ == "__main__":
-    run()
+    main_sync()

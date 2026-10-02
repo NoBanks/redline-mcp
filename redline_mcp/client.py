@@ -1,112 +1,136 @@
-"""REDLINE API client wrapper."""
+"""Async HTTP client for the real REDLINE API."""
+
+from __future__ import annotations
 
 import os
 from typing import Any
 
 import httpx
-from pydantic import BaseModel
+
+DEFAULT_BASE_URL = "https://redline.nohumannearby.com"
+DEFAULT_TIMEOUT = 60.0
+ANALYZE_TIMEOUT = 900.0
 
 
-class REDLINEAPIError(Exception):
-    """Custom exception for REDLINE API errors."""
+class RedlineAPIError(Exception):
+    """Raised on any non-2xx response from the REDLINE API."""
 
-    def __init__(self, status_code: int, message: str, details: dict[str, Any] | None = None):
-        self.status_code = status_code
+    def __init__(self, status: int, error: str, message: str | None = None) -> None:
+        self.status = status
+        self.error = error
         self.message = message
-        self.details = details or {}
-        super().__init__(f"REDLINE API error ({status_code}): {message}")
+        detail = f"HTTP {status}: {error}"
+        if message:
+            detail = f"{detail} - {message}"
+        super().__init__(detail)
 
 
-class REDLINEClient:
-    """Async client for the REDLINE backend API."""
+class RedlineClient:
+    """Client for the four real REDLINE API routes.
 
-    def __init__(self):
-        self.api_base = os.environ.get("REDLINE_API_BASE")
-        self.api_key = os.environ.get("REDLINE_API_KEY")
-        self.firm_id = os.environ.get("REDLINE_FIRM_ID")
+    Environment is read at call time so a missing key never crashes at import.
+    """
 
-        if not self.api_base:
-            raise ValueError("REDLINE_API_BASE environment variable is required")
-        if not self.api_key:
-            raise ValueError("REDLINE_API_KEY environment variable is required")
+    def __init__(self) -> None:
+        self._api_key = os.environ.get("REDLINE_API_KEY")
+        base = os.environ.get("REDLINE_API_BASE", DEFAULT_BASE_URL)
+        self._base_url = base.rstrip("/")
 
-        self.base_url = self.api_base.rstrip("/")
-        self._client: httpx.AsyncClient | None = None
+    @property
+    def api_key(self) -> str | None:
+        return self._api_key
 
-    async def _get_client(self) -> httpx.AsyncClient:
-        """Get or create the async HTTP client."""
-        if self._client is None:
-            self._client = httpx.AsyncClient(
-                base_url=self.base_url,
-                headers={
-                    "Authorization": f"Bearer {self.api_key}",
-                    "Content-Type": "application/json",
-                },
-                timeout=60.0,
+    def _headers(self) -> dict[str, str]:
+        if not self._api_key:
+            raise RedlineAPIError(
+                status=0,
+                error="config",
+                message="REDLINE_API_KEY is not set.",
             )
-        return self._client
+        return {
+            "Authorization": f"Bearer {self._api_key}",
+            "Accept": "application/json",
+        }
 
-    async def post(self, path: str, json: dict[str, Any]) -> dict[str, Any]:
-        """Make a POST request to the REDLINE API.
-
-        Args:
-            path: API endpoint path (e.g., "/v1/redline")
-            json: Request body as dictionary
-
-        Returns:
-            Response JSON as dictionary
-
-        Raises:
-            REDLINEAPIError: If the API returns an error status code
-        """
-        client = await self._get_client()
-
-        headers: dict[str, str] = {}
-        if self.firm_id:
-            headers["X-Firm-ID"] = self.firm_id
-
-        try:
-            response = await client.post(path, json=json, headers=headers)
-        except httpx.TimeoutException as e:
-            raise REDLINEAPIError(
-                status_code=408,
-                message="Request timed out",
-                details={"original_error": str(e)},
+    async def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        timeout: float = DEFAULT_TIMEOUT,
+        json_body: dict[str, Any] | None = None,
+        params: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        url = f"{self._base_url}{path}"
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            response = await client.request(
+                method,
+                url,
+                headers=self._headers(),
+                json=json_body,
+                params=params,
             )
-        except httpx.RequestError as e:
-            raise REDLINEAPIError(
-                status_code=0,
-                message=f"Request failed: {e}",
-                details={"original_error": str(e)},
-            )
-
-        if not response.is_success:
+        if response.status_code < 200 or response.status_code >= 300:
+            error = f"HTTP {response.status_code}"
+            message: str | None = None
             try:
-                error_body = response.json()
-                error_message = error_body.get("error", response.text)
-                error_details = error_body.get("details", {})
-            except Exception:
-                error_message = response.text or "Unknown error"
-                error_details = {}
-
-            raise REDLINEAPIError(
-                status_code=response.status_code,
-                message=error_message,
-                details=error_details,
+                body = response.json()
+                if isinstance(body, dict):
+                    raw_error = body.get("error")
+                    if isinstance(raw_error, str) and raw_error:
+                        error = raw_error
+                    raw_message = body.get("message")
+                    if isinstance(raw_message, str) and raw_message:
+                        message = raw_message
+            except ValueError:
+                text = response.text.strip()
+                if text:
+                    message = text[:500]
+            raise RedlineAPIError(status=response.status_code, error=error, message=message)
+        try:
+            data = response.json()
+        except ValueError as exc:
+            raise RedlineAPIError(
+                status=response.status_code,
+                error="Invalid JSON response",
+                message=str(exc),
+            ) from exc
+        if not isinstance(data, dict):
+            raise RedlineAPIError(
+                status=response.status_code,
+                error="Unexpected response shape",
+                message="Expected a JSON object.",
             )
+        return data
 
-        return response.json()
+    async def analyze(self, filename: str, content_b64: str, content_type: str) -> dict[str, Any]:
+        """POST /api/v1/analyze. Long documents can take minutes: 900 s timeout."""
+        return await self._request(
+            "POST",
+            "/api/v1/analyze",
+            timeout=ANALYZE_TIMEOUT,
+            json_body={
+                "filename": filename,
+                "content": content_b64,
+                "contentType": content_type,
+            },
+        )
 
-    async def close(self) -> None:
-        """Close the HTTP client connection."""
-        if self._client is not None:
-            await self._client.aclose()
-            self._client = None
+    async def history(self, limit: int, offset: int) -> dict[str, Any]:
+        """GET /api/v1/history."""
+        return await self._request(
+            "GET",
+            "/api/v1/history",
+            params={"limit": limit, "offset": offset},
+        )
 
-    async def __aenter__(self) -> "REDLINEClient":
-        """Async context manager entry."""
-        return self
+    async def analysis(self, analysis_id: str) -> dict[str, Any]:
+        """GET /api/v1/analysis/{id}."""
+        from urllib.parse import quote
 
-    async def __aexit__(self, exc_type, exc_val, exc_tb) -> None:
-        """Async context manager exit."""
-        await self.close()
+        encoded = quote(analysis_id, safe="")
+        return await self._request("GET", f"/api/v1/analysis/{encoded}")
+
+    async def usage(self) -> dict[str, Any]:
+        """GET /api/v1/usage."""
+        return await self._request("GET", "/api/v1/usage")

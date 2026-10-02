@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "redline-mcp"
-version = "0.1.0"
+version = "0.2.0"
 description = "MCP server for REDLINE, sovereign AI for legal contract review at law firms. ABA Model Rule 5.3 compliant, local-inference architecture."
 readme = "README.md"
 license = { file = "LICENSE" }
